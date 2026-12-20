@@ -127,8 +127,18 @@
       </div>
     </Modal>
 
-    <!-- 隐藏的文件上传输入 -->
-    <input type="file" ref="fileInput" @change="handleFileUpload" style="display: none" multiple />
+    <!-- 隐藏的文件上传输入。
+         注意不要用 display:none：部分 WebView 下 display:none 的元素不响应
+         程序化 click，选择框会"有时候弹不出来"。用视觉隐藏但保留布局盒。 -->
+    <input
+      type="file"
+      ref="fileInput"
+      @change="handleFileUpload"
+      multiple
+      class="file-input-hidden"
+      tabindex="-1"
+      aria-hidden="true"
+    />
     
     <!-- 上传任务面板 -->
     <div v-if="showUploadPanel" class="upload-panel">
@@ -1164,16 +1174,29 @@ Events.On('file-manager:files-dropped', async (event) => {
 
 // 触发上传
 const triggerUpload = () => {
-  fileInput.value?.click()
+  const el = fileInput.value
+  if (!el) {
+    // 面板处于非激活标签时 dockview 会把 DOM 摘除，fileInput 为 null；
+    // 直接 ?.click() 会静默失败，用户看到的就是"点了上传没反应"。
+    console.warn('[FileManager] 上传输入框不可用（面板未激活），请切换到文件管理标签后重试')
+    showMessage(t('fileManager.uploadFailedMsg', { error: '文件选择框未就绪，请重试' }), 'warning')
+    return
+  }
+  // 清空上次选择，保证选同一个文件也能再次触发 change
+  el.value = ''
+  el.click()
 }
 
 // 处理文件上传
 const handleFileUpload = async (event) => {
   const files = event.target.files
   if (!files || files.length === 0) return
-  
+
   // 将 FileList 转换为数组
   const filesArray = Array.from(files)
+  // 立刻清空 input：否则再次选择同一个文件不会触发 change 事件（浏览器认为值没变），
+  // 用户看到的就是"点了上传没反应、窗口弹不出来"。异常分支也不会漏掉重置。
+  event.target.value = ''
   
   
   try {
@@ -1203,19 +1226,16 @@ const handleFileUpload = async (event) => {
         showMessage(t('fileManager.extractSuccess'), 'success')
         logFileOperation(currentConnId.value, 'extract', file.name)
         loadFiles()
-        event.target.value = ''
         return
       }
     }
-    
+
     // 普通文件上传
     await uploadFilesWithTasks(filesArray)
   } catch (error) {
     console.error('[FileManager] 上传失败:', error)
     showMessage(t('fileManager.uploadFailedMsg', { error: error.message }), 'error')
   }
-  
-  event.target.value = ''
 }
 
 // 监听新建文件夹对话框
@@ -1625,6 +1645,21 @@ const batchChmod = () => {
   position: relative;
   position: relative;
   overflow: hidden;
+}
+
+/* 视觉隐藏但保留布局盒：display:none 在部分 WebView 下不响应程序化 click */
+.file-input-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
 }
 
 /* ✅ 文件表格容器 - 占据剩余空间 */

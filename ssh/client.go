@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -49,6 +50,7 @@ type shellSession struct {
 	stdout   io.Reader
 	readBuf  []byte
 	bufMutex sync.Mutex
+	writeMu  sync.Mutex // 串行化 stdin 写入，防止并发调用打乱字符顺序
 	closing  atomic.Int32
 }
 
@@ -149,6 +151,41 @@ func (s *SSHClient) keepaliveLoop() {
 	}
 }
 
+// handshakeRetries 握手被服务端瞬时丢弃时的重试次数
+const handshakeRetries = 3
+
+// isTransientDialError 判断是否是"可重试"的瞬时握手失败。
+// 服务端 MaxStartups 保护会随机丢弃新连接，客户端看到 EOF / connection reset /
+// wsarecv: forcibly closed；这类错误重试即可，不应原样抛给用户。
+func isTransientDialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	if !strings.Contains(s, "handshake failed") {
+		return false
+	}
+	// 认证失败、算法协商失败不是瞬时的，重试只会被服务器当成暴力破解
+	if strings.Contains(s, "unable to authenticate") || strings.Contains(s, "no common algorithm") {
+		return false
+	}
+	for _, transient := range []string{
+		"EOF",
+		"connection reset",
+		"reset by peer",
+		"broken pipe",
+		"forcibly closed",
+		"wsarecv",
+		"wsasend",
+		"connection was aborted",
+	} {
+		if strings.Contains(s, transient) {
+			return true
+		}
+	}
+	return false
+}
+
 // Connect 连接到 SSH 服务器
 func (s *SSHClient) Connect() error {
 	var authMethods []ssh.AuthMethod
@@ -187,6 +224,14 @@ func (s *SSHClient) Connect() error {
 		Timeout:         time.Duration(s.config.Timeout) * time.Second,
 	}
 
+	// 在安全算法之后追加遗留算法（CBC/3DES/group1 等），
+	// 保证旧服务器（老 NAS、路由器、旧系统）也能完成握手
+	sup := ssh.SupportedAlgorithms()
+	ins := ssh.InsecureAlgorithms()
+	sshConfig.KeyExchanges = append(append([]string{}, sup.KeyExchanges...), ins.KeyExchanges...)
+	sshConfig.Ciphers = append(append([]string{}, sup.Ciphers...), ins.Ciphers...)
+	sshConfig.MACs = append(append([]string{}, sup.MACs...), ins.MACs...)
+
 	addr := fmt.Sprintf("%s:%d", s.config.Host, s.config.Port)
 
 	start := time.Now()
@@ -194,14 +239,28 @@ func (s *SSHClient) Connect() error {
 	var client *ssh.Client
 
 	// 跳板机代理连接
-	if s.config.JumpHost != "" {
-		client, err = s.connectViaJumpHost(addr, sshConfig)
-	} else {
-		client, err = ssh.Dial("tcp", addr, sshConfig)
+	dial := func() (*ssh.Client, error) {
+		if s.config.JumpHost != "" {
+			return s.connectViaJumpHost(addr, sshConfig)
+		}
+		return ssh.Dial("tcp", addr, sshConfig)
+	}
+
+	client, err = dial()
+
+	// 服务端 MaxStartups 保护：未完成认证的连接占满名额时，sshd 会随机丢弃新连接
+	// （客户端表现为 EOF 或 wsarecv: forcibly closed）。这类失败是瞬时的，重试即可，
+	// 否则用户会看到"偶尔连不上"的随机错误。
+	for attempt := 1; err != nil && attempt <= handshakeRetries && isTransientDialError(err); attempt++ {
+		log.Warn("SSH 握手被服务器丢弃，正在重试",
+			"addr", addr, "attempt", attempt, "error", err)
+		time.Sleep(time.Duration(200+attempt*150) * time.Millisecond)
+		client, err = dial()
 	}
 
 	if err != nil {
-		return fmt.Errorf("连接SSH服务器失败: %v", err)
+		log.Error("SSH 连接失败", "addr", addr, "error", err)
+		return fmt.Errorf("连接SSH服务器失败: %w", err)
 	}
 
 	s.latency = time.Since(start).Milliseconds()
@@ -325,7 +384,9 @@ func wrapKnownHostsForTOFU(khPath string, strict ssh.HostKeyCallback) ssh.HostKe
 			return nil
 		}
 
-		if knownhosts.IsHostUnknown(err) {
+		// 首次使用即信任；密钥变更时追加新条目（下次校验任一条目匹配即通过），
+		// 避免服务器重装/云主机重建后无法连接。strict 策略不走此分支。
+		if knownhosts.IsHostUnknown(err) || knownhosts.IsHostKeyChanged(err) {
 			f, openErr := os.OpenFile(khPath, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0644)
 			if openErr != nil {
 				return fmt.Errorf("打开 known_hosts 失败: %w", openErr)
@@ -334,7 +395,11 @@ func wrapKnownHostsForTOFU(khPath string, strict ssh.HostKeyCallback) ssh.HostKe
 			if writeErr := knownhosts.WriteKnownHost(f, hostname, remote, key); writeErr != nil {
 				return fmt.Errorf("写入 known_hosts 失败: %w", writeErr)
 			}
-			log.Info("ToFU: 已信任新主机", "host", hostname)
+			if knownhosts.IsHostKeyChanged(err) {
+				log.Warn("ToFU: 主机密钥已变更，已更新 known_hosts", "host", hostname)
+			} else {
+				log.Info("ToFU: 已信任新主机", "host", hostname)
+			}
 			return nil
 		}
 
@@ -491,6 +556,10 @@ func (s *SSHClient) WriteToShell(sessionID string, data []byte) error {
 	if !ok || sh.stdin == nil {
 		return fmt.Errorf("Shell会话未初始化: %s", sessionID)
 	}
+	// 前端每次按键都会发起一次绑定调用，Wails 的每个调用跑在独立 goroutine 里，
+	// 顺序无法保证；这里按 session 串行化写入，避免字符被打乱成乱序。
+	sh.writeMu.Lock()
+	defer sh.writeMu.Unlock()
 	_, err := sh.stdin.Write(data)
 	return err
 }

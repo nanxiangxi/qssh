@@ -168,10 +168,15 @@ const props = defineProps({
 
 const emit = defineEmits(['toggle-collapse', 'copy', 'remove', 're-execute'])
 
-// 去除 ANSI 转义序列
+// 去除 ANSI 转义序列。
+// 必须同时覆盖 CSI 和 OSC：只写 CSI 的正则遇到 bash 每次出提示符都会发的
+// OSC 窗口标题 "\x1b]0;user@host: ~\x07" 时只吃掉 "\x1b]"，剩下
+// "0;user@host: ~" 会原样显示在块内容里。
+const ANSI_RE = /\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)|\x1B[\[\]()#][0-?]*[ -/]*[@-~]|\x1B[@-Z\\-_]/g
+
 function stripAnsi(s) {
   if (!s) return s
-  return s.replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g, '')
+  return s.replace(ANSI_RE, '')
 }
 
 // 显示内容（plainText=true 时剥离 ANSI）

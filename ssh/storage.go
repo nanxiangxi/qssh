@@ -256,7 +256,9 @@ func (sm *StorageManager) saveLocked() error {
 	return nil
 }
 
-// AddConnection 添加新连接（默认未保存）。
+// AddConnection 添加新连接。
+// 是否落盘由调用方通过 conn.Saved 决定：默认（false）视为临时连接，不落盘；
+// 设 true 则自动保存到本地，重启后仍可见。
 func (sm *StorageManager) AddConnection(conn *ConnectionInfo) error {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
@@ -266,7 +268,6 @@ func (sm *StorageManager) AddConnection(conn *ConnectionInfo) error {
 	}
 
 	conn.Status = "disconnected"
-	conn.Saved = false
 	sm.connections[conn.ID] = conn
 	return sm.saveLocked()
 }

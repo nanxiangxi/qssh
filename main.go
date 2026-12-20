@@ -26,7 +26,7 @@ var trayIcon []byte
 
 // 版本信息
 const (
-	AppVersion = "0.4.2"
+	AppVersion = "0.4.3"
 	AppName    = "启SSH"
 	AppNameEN  = "Qssh"
 )
@@ -304,18 +304,30 @@ func main() {
 					if !sshService.IsShellSessionActive(connID, sessionID) {
 						continue
 					}
-					n, err := sshService.ReadFromShellSession(connID, sessionID, buf)
-					if err != nil {
-						fmt.Printf("[OutputReader] 读取失败: connID=%s, sessionID=%s, err=%v\n", connID, sessionID, err)
-						continue
+					// 一次把待发数据全部取完并合并成一条事件再发：
+					// ReadFromShellSession 每次只取 4096 字节，剩下的要等下一轮 20ms 才发，
+					// 大段输出会被切成碎块、在终端里断续成团，还会把转义序列切断。
+					var out []byte
+					for {
+						n, err := sshService.ReadFromShellSession(connID, sessionID, buf)
+						if err != nil {
+							fmt.Printf("[OutputReader] 读取失败: connID=%s, sessionID=%s, err=%v\n", connID, sessionID, err)
+							break
+						}
+						if n == 0 {
+							break
+						}
+						out = append(out, buf[:n]...)
+						// 缓冲区没读满说明已取完，本轮结束
+						if n < len(buf) {
+							break
+						}
 					}
-					if n > 0 {
-						data := string(buf[:n])
-						fmt.Printf("[OutputReader] 输出: connID=%s, sessionID=%s, data=%s\n", connID, sessionID, data[:min(50, len(data))])
+					if len(out) > 0 {
 						app.Event.Emit("ssh:terminal-output", map[string]interface{}{
 							"connID":    connID,
 							"sessionID": sessionID,
-							"data":      data,
+							"data":      string(out),
 						})
 					}
 				}
@@ -333,13 +345,6 @@ func main() {
 }
 
 // calculateWindowSize 根据屏幕大小计算合适的窗口尺寸
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 func calculateWindowSize(app *application.App) (int, int) {
 	type size struct {
 		width  int

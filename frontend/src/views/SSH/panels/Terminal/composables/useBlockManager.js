@@ -12,8 +12,33 @@ export const BLOCK_STATUS = { RUNNING: 'running', SUCCESS: 'success', FAILED: 'f
 // 兼容 ANSI 转义序列
 const PROMPT_RE = /[\$#]\s*$/
 const ANY_PROMPT_RE = /[\$#]\s*$/
-// ANSI 转义序列正则
-const ANSI_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g
+
+// ANSI 转义序列正则。
+// 必须同时覆盖两类，否则控制序列会原样漏进块内容：
+//   OSC  "\x1b]0;user@host: ~\x07"（窗口标题，bash 每次出提示符都会发）或 "\x1b]..\x1b\\"
+//   CSI  "\x1b[32m" / "\x1b[?2004h" 等
+// 旧写法 /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g 只能吃到 CSI：
+// 遇到 OSC 时它只吃掉 "\x1b]" 两个字符，后面的 "0;user@host: ~\x07" 会整段留下，
+// 把提示符行污染成 "0;user@host: ~...user@host:~$ "，导致 isPromptLine 匹配不到，
+// 命令块永远停在「运行中」。
+const ANSI_RE = /\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)|\x1B[\[\]()#][0-?]*[ -/]*[@-~]|\x1B[@-Z\\-_]/g
+
+// 只有这一行确实"像 shell 提示符"（user@host..、[root@host ~].. 或单独的 $/#）
+// 才认为是命令边界。仅凭行尾的 $/# 判断会把普通输出（如 "price is 100$"、
+// "abc$"）误判成提示符，导致块被提前结束、最后一行内容被剥掉 ——
+// 用户看到的就是"命令输出被截断/混乱"。
+export function isPromptLine(line) {
+  if (!line) return false
+  const s = line.trim()
+  if (!ANY_PROMPT_RE.test(s)) return false
+  if (s === '$' || s === '#') return true
+  if (/^[\w.-]+@[\w.-]+[:\s]/.test(s)) return true      // user@host:~$
+  if (/^\[.*@.*\]/.test(s)) return true                // [root@host ~]#
+  if (/^[\w.-]+:\S*[\$#]$/.test(s)) return true        // host:path$
+  if (/^\(.*\)\s*\S+@/.test(s)) return true            // (venv) user@host:~$
+  if (/^(?:ba|da|z|k|fi)?sh[-.\d]*[\$#]$/.test(s)) return true // bash-5.1$ / sh$
+  return false
+}
 
 export function useBlockManager() {
   const blocks = ref([])
@@ -82,10 +107,9 @@ export function useBlockManager() {
     // 去除 ANSI 转义序列后再检测
     const clean = str.replace(ANSI_RE, '')
     const lines = clean.split('\n')
-    // 检查最后 3 行是否包含提示符
+    // 检查最后 3 行是否包含提示符（用 isPromptLine，避免把普通输出的 $/# 当提示符）
     for (let i = Math.max(0, lines.length - 3); i < lines.length; i++) {
-      const line = lines[i].trim()
-      if (ANY_PROMPT_RE.test(line)) {
+      if (isPromptLine(lines[i])) {
         return true
       }
     }
@@ -97,8 +121,10 @@ export function useBlockManager() {
     if (!str) return str
     const lines = str.split('\n')
     if (lines.length === 0) return str
-    const last = lines[lines.length - 1]
-    if (ANY_PROMPT_RE.test(last)) {
+    // 必须先剥 ANSI 再判断：原始行前面常带 OSC 标题/CSI 颜色码，
+    // 不剥的话 isPromptLine 匹配不到，提示符行会残留在块内容里。
+    const last = lines[lines.length - 1].replace(ANSI_RE, '')
+    if (isPromptLine(last)) {
       lines.pop() // 去掉提示符行
     }
     // 去掉末尾空行
@@ -134,12 +160,16 @@ export function useBlockManager() {
 
     // 剥离开头的命令回显（shell echo 回来的命令本身）
     // 格式: "command\n" 或 "command\r\n" 开头
-    if (activeBlock.value.command && content) {
+    // 回显前面常带 OSC 标题 / CSI 颜色码，先剥掉再比对，否则匹配不到。
+    const contentNoAnsi = content.replace(ANSI_RE, '')
+    if (activeBlock.value.command && contentNoAnsi) {
       const cmd = activeBlock.value.command
-      if (content.startsWith(cmd + '\r\n')) {
-        content = content.slice(cmd.length + 2)
-      } else if (content.startsWith(cmd + '\n')) {
-        content = content.slice(cmd.length + 1)
+      if (contentNoAnsi.startsWith(cmd + '\r\n')) {
+        content = contentNoAnsi.slice(cmd.length + 2)
+      } else if (contentNoAnsi.startsWith(cmd + '\n')) {
+        content = contentNoAnsi.slice(cmd.length + 1)
+      } else {
+        content = contentNoAnsi
       }
       // 去掉开头的空行
       content = content.replace(/^[\r\n]+/, '')

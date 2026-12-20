@@ -233,6 +233,10 @@ function onBlocksScroll() {
   scrollTimer = setTimeout(() => { isUserScrolling = false }, 5000)
 }
 
+// xterm 尚未创建时（initXterm 可能因容器未就绪而重试）先把输出缓存下来，
+// 等 xterm 就绪后一次性补写，避免登录 banner 在前几帧被丢掉。
+let pendingWrites = ''
+
 function onOutput(event) {
   if (disposed) return // 组件已卸载，跳过
   const d = event?.data
@@ -242,10 +246,12 @@ function onOutput(event) {
   console.log(`[Terminal] onOutput: sessionId=${sessionId}, text=${JSON.stringify(text).substring(0, 100)}`)
   if (highlightEnabled.value) text = highlightOutput(text)
   if (xterm) {
+    if (pendingWrites) { xterm.write(pendingWrites); pendingWrites = '' }
     xterm.write(text)
     console.log(`[Terminal] xterm.write 成功: sessionId=${sessionId}`)
   } else {
-    console.warn(`[Terminal] xterm 不存在，无法写入: sessionId=${sessionId}`)
+    pendingWrites += text
+    console.warn(`[Terminal] xterm 尚未就绪，已缓存 ${pendingWrites.length} 字节: sessionId=${sessionId}`)
   }
   bm.appendOutput(text)
   bm.endBlockIfPrompt()
@@ -254,13 +260,24 @@ function onOutput(event) {
 
 function onDisconnected(e) { if (disposed || e?.data?.connID !== connId) return; status.value = 'disconnected'; bm.addSystemMessage(t('terminal.disconnectedMessage')); logConnectionEvent(connId, 'disconnect') }
 function onReconnected(e) { if (disposed || e?.data?.connID !== connId) return; status.value = 'active'; SSHService.StartShellSessionWithID(connId, sessionId).catch(() => {}); logConnectionEvent(connId, 'reconnect') }
-function onAITerminalExecStart(e) { if (disposed) return; const d = e?.data; if (!d || d.sessionID !== sessionId) return; if (!bm.activeBlock.value) bm.startCommand(`[AI] ${d.command}`) }
+function onAITerminalExecStart(e) { if (disposed) return; const d = e?.data; if (!d || d.sessionID !== sessionId) return; bm.startCommand(`[AI] ${d.command}`) }
 
 onMounted(async () => {
   sm.createSession(sessionId, connId, { type: isAI ? SESSION_TYPE.AI : SESSION_TYPE.NORMAL })
   initXterm()
   if (xtRef.value) clipboard.trackSelection(xtRef.value, () => xterm)
   if (!connId || connId === 'default-connection') return
+
+  // 必须先注册输出监听，再启动 shell。
+  // shell 一启动，远端就会立刻吐出登录 banner / MOTD / 第一个提示符，
+  // 后端每 20ms 就把这些输出发成事件；如果监听注册在 StartShellSession 之后，
+  // 这些事件没人接就会丢，用户看到的就是"连接后没有登录前缀，直接一行提示符"。
+  Events.On('ssh:terminal-output', onOutput)
+  Events.On('ssh:connection-disconnected', onDisconnected)
+  Events.On('ssh:connection-reconnected', onReconnected)
+  Events.On('ai:terminal-exec-start', onAITerminalExecStart)
+  document.addEventListener('keydown', onGlobalKey)
+
   status.value = 'starting'
   try {
     await SSHService.StartShellSessionWithID(connId, sessionId)
@@ -280,11 +297,6 @@ onMounted(async () => {
     }
     return
   }
-  Events.On('ssh:terminal-output', onOutput)
-  Events.On('ssh:connection-disconnected', onDisconnected)
-  Events.On('ssh:connection-reconnected', onReconnected)
-  document.addEventListener('keydown', onGlobalKey)
-  Events.On('ai:terminal-exec-start', onAITerminalExecStart)
 })
 
 // 注入标签切换标记（来自 DockviewLayout）
@@ -346,6 +358,8 @@ function initXterm() {
   }
   xtermEl.value = xtRef.value.querySelector('.xterm') || xtRef.value
   console.log(`[Terminal] initXterm 完成: sessionId=${sessionId}, connId=${connId}`)
+  // 补写 xterm 就绪之前到达的输出（登录 banner / 首个提示符）
+  if (pendingWrites) { xterm.write(pendingWrites); pendingWrites = '' }
   // 延迟 fit 确保容器尺寸正确（跳过临时终端场景，避免干扰 DOM 移动）
   safeFit(100)
   safeFit(300)
@@ -402,9 +416,24 @@ function initXterm() {
     }
     if (data === '\r') {
       showCompletion.value = false
+      // xtermBuf 是逐键累积的权威来源，优先使用；
+      // 只有它为空时才回退去读 xterm buffer（例如右键粘贴走 send() 绕过了 xtermBuf）。
       let actualCmd = xtermBuf.trim()
-      if (xterm) { try { const line = xterm.buffer.active.getLine(xterm.buffer.active.cursorY); if (line) { const lt = line.translateToString(true).trim(); const pi = Math.max(lt.lastIndexOf('$ '), lt.lastIndexOf('# ')); if (pi >= 0) actualCmd = lt.substring(pi + 2).trim(); else if (lt.length > 0) actualCmd = lt } } catch {} }
-      if (actualCmd && !bm.activeBlock.value) { bm.startCommand(actualCmd); ch.addCommand(actualCmd); logTerminalCommand(connId, actualCmd); cdSync.detectCd(actualCmd) }
+      if (!actualCmd && xterm) {
+        try {
+          // cursorY 是相对 baseY 的偏移（0..rows-1），而 getLine 要绝对行号。
+          // 之前直接用 cursorY，缓冲区滚动后就会取到 scrollback 里的旧行，
+          // 块标题因此显示成上一条输出的内容（例如 help 的一行）而非真实命令。
+          const buf = xterm.buffer.active
+          const line = buf.getLine(buf.baseY + buf.cursorY)
+          if (line) {
+            const lt = line.translateToString(true).trim()
+            const pi = Math.max(lt.lastIndexOf('$ '), lt.lastIndexOf('# '))
+            if (pi >= 0) actualCmd = lt.substring(pi + 2).trim(); else if (lt.length > 0) actualCmd = lt
+          }
+        } catch {}
+      }
+      if (actualCmd) { bm.startCommand(actualCmd); ch.addCommand(actualCmd); logTerminalCommand(connId, actualCmd); cdSync.detectCd(actualCmd) }
       xtermBuf = ''; send('\r'); return
     }
     if (cc === 3) { bm.cancelCommand(); xtermBuf = ''; showCompletion.value = false; send('\x03'); return }
@@ -503,21 +532,29 @@ function autoResizeTextarea() { const t = inpRef.value; if (!t) return; t.style.
 function exec() {
   const c = cmd.value.trim(); send((c || '') + '\r'); cmd.value = ''; xtermBuf = ''; showCompletion.value = false
   nextTick(() => { if (inpRef.value) inpRef.value.style.height = 'auto' })
-  if (c) { logTerminalCommand(connId, c); if (!bm.activeBlock.value) { bm.startCommand(c); ch.addCommand(c); if (isRecording.value) recordingEntries.value.push({ type: 'command', data: c, timestamp: Date.now() - recordingStartTime }) } }
+  // 不要再判断 !bm.activeBlock.value：如果上一个块因为漏检提示符没结束，
+  // 这个守卫会让新命令被静默吞掉，它的输出也被追加进旧块，界面就"混乱"了。
+  // startCommand 内部本来就会先结束上一个块。
+  if (c) { logTerminalCommand(connId, c); bm.startCommand(c); ch.addCommand(c); if (isRecording.value) recordingEntries.value.push({ type: 'command', data: c, timestamp: Date.now() - recordingStartTime }) }
   cdSync.detectCd(c)
 }
-async function send(data) {
+// 输入串行队列：每次按键都单独发起一次 IPC 调用，而 Wails 的调用是并发处理的，
+// 不排队的话字符/控制序列到达远端的顺序会乱，表现为命令错乱、回显错位。
+let sendQueue = Promise.resolve()
+function send(data) {
   if (status.value !== 'active') {
     console.warn(`[Terminal] send 跳过: sessionId=${sessionId}, status=${status.value}`)
-    return
+    return sendQueue
   }
-  console.log(`[Terminal] send: sessionId=${sessionId}, data=${JSON.stringify(data).substring(0, 50)}`)
-  try {
-    await SSHService.WriteToTerminalByID(connId, sessionId, data)
-    console.log(`[Terminal] send 成功: sessionId=${sessionId}`)
-  } catch (e) {
-    console.error(`[Terminal] send 失败: sessionId=${sessionId}`, e)
-  }
+  const chunk = data
+  sendQueue = sendQueue.then(async () => {
+    try {
+      await SSHService.WriteToTerminalByID(connId, sessionId, chunk)
+    } catch (e) {
+      console.error(`[Terminal] send 失败: sessionId=${sessionId}`, e)
+    }
+  })
+  return sendQueue
 }
 
 function onGlobalKey(e) { if (!disposed && e.ctrlKey && e.key === 'f') { e.preventDefault(); openSearch() } }

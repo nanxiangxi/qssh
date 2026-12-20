@@ -29,7 +29,9 @@ export function setTargetTerminal(sessionId) {
 
 // 提示符检测（与 useBlockManager 一致）
 const PROMPT_RE = /[\$#]\s*$/
-const ANSI_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g
+// 同时覆盖 OSC（\x1b]0;title\x07）与 CSI（\x1b[32m），
+// 否则 OSC 的 payload 会残留在文本里，让提示符检测失效、AI 命令一直等到超时。
+const ANSI_RE = /\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)|\x1B[\[\]()#][0-?]*[ -/]*[@-~]|\x1B[@-Z\\-_]/g
 
 export function initAIToolExecutor() {
   if (initialized) return

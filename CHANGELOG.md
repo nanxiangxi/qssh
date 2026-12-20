@@ -3,6 +3,50 @@
 > ️ **重要提示**：基于普遍认知，我们将 `v1.0.0` 定为首个正式版本。在此之前（Pre-1.0），我们的软件随时可能进行破坏性的更新，请谨慎用于生产环境。
 
 ---
+### [v0.4.3] - 2026-12-21
+
+修复连接握手被重置、连接配置不保存、终端显示错乱等重要问题。
+
+#### 用户反馈的需求 (User Requests)
+
+本次更新关闭两个 issue，均来自用户反馈：
+
+- **[#15] 无法与服务器建立安全连接**（@jervy 反馈）：「所有信息正确的情况下无法连接」。用户提供的截图中报错为 `read tcp ...: wsarecv: An existing connection was forcibly closed by the remote host`，即连接在握手阶段被服务器重置。经复现，是服务端 sshd 的 `MaxStartups` 保护在未完成认证连接占满名额时随机丢弃新连接所致，客户端应重试而不是直接失败。
+- **[#17] 希望新增功能**（@muyangrendequzhang 反馈）：「每次连接服务器填写内容后，关闭软件，连接并不能保存下来，能不能添加一个这样的功能」。即希望连接配置在创建后自动保存，而不是必须手动点右下角保存。
+
+此外还修复了用户反馈的若干终端显示问题（登录横幅消失、结构化终端块不结束/块标题错乱、命令输出被截断、上传选择框偶发弹不出）。
+
+#### 修复BUG (Fix)
+
+- **连接被服务器重置（#15）**：部分服务器（如端口非标准的 sshd）在 `MaxStartups` 保护下，未完成认证的连接占满名额时会随机丢弃新连接，客户端表现为 `EOF` 或 Windows 上的 `wsarecv: An existing connection was forcibly closed by the remote host`，导致"信息都填对了、就是连不上"。现在握手失败会自动重试 3 次（仅对这类瞬时错误重试，认证失败 / 算法不兼容不重试，避免被服务器当成暴力破解）。
+- **自动重连风暴**：`AutoReconnect` 加了去重。断线回调此前会被 keepalive、健康检查、shell EOF 三处同时触发，可能并发跑多个重连循环，反而把服务端 `MaxStartups` 名额占满、越重连越连不上。
+- **连接配置不保存（#17）**：`StorageManager.AddConnection` 强制把 `Saved` 置回 `false`，覆盖了 `CreateAndConnectWithGroup` 传入的 `Saved: true`，导致新建连接永远不落盘，关闭软件后连接就没了。现在由调用方通过 `Saved` 决定是否保存，连接创建即保存。
+- **登录横幅 / MOTD 丢失**：终端的 `ssh:terminal-output` 监听注册在 `StartShellSession` 之后，而 shell 一启动远端就立刻吐出登录 banner 和第一个提示符，这些事件没人接就丢了 —— 于是连接后只剩一行提示符。现在先注册监听再启动 shell，并缓存 xterm 就绪前到达的输出，就绪后补写。
+- **结构化终端块不结束、块标题错乱**：
+  - `cursorY` 是相对 `baseY` 的偏移、`getLine()` 要绝对行号，滚动后用 `getLine(cursorY)` 会读到 scrollback 里的旧行，导致块标题显示成上一条输出的内容。现改为 `getLine(baseY + cursorY)`。
+  - `!bm.activeBlock.value` 守卫会把新命令静默吞掉（`startCommand` 内部本来就会先结束上一个块），去掉后命令不再被吞、输出不再挤进旧块。
+  - `OSC` 窗口标题序列（`\x1b]0;user@host: ~\x07`）此前没被 ANSI 正则剥离（只认 CSI），提示符行被污染成 `0;user@host: ~user@host:~$`，`isPromptLine()` 匹配不到，块就永远停在「运行中」。现在 ANSI 正则同时覆盖 OSC 与 CSI，并覆盖 `stripTrailingPrompt`、命令回显剥离、`TerminalBlock` 显示、AI 命令提示符检测。
+- **命令输出被截断 / 视觉混乱**：
+  - 提示符检测原用 `/[\$#]\s*$/`，会把 `price is 100$` 这类普通输出行误判成提示符，提前结束块并剥掉末行。现改为结构判定 `isPromptLine()`（识别 `user@host:path$`、`[root@host ~]#`、`host:path$`、`bash-5.1$` 等）。
+  - `highlightOutput` 会在已含转义序列的输出上再套一层颜色，把 `\x1b[01;34m` 破坏成 `\x1b[\x1b[36m01\x1b[0m;34m`。现在含转义序列的输出直接返回，不再着色。
+  - 终端输出原每 20ms 只取 4096 字节，剩余部分下一轮才发，大段输出会被切成碎块、还会切断转义序列。现在每轮取完并合并成一条事件再发。
+  - 每次按键发一次 IPC 且 Wails 并发处理，字符到达远端的顺序不保证。现在前端串行入队、后端按 session 加锁写入。
+- **上传文件偶发弹不出选择框**：
+  - 面板未激活时 dockview 会摘除 DOM，`fileInput` 为 `null`，`?.click()` 静默失败。现增加兜底提示。
+  - `<input type="file">` 的 `display:none` 在部分 WebView 下不响应程序化 click，改为视觉隐藏。
+  - `handleFileUpload` 末尾才重置 `event.target.value`，异常分支会漏掉，导致再选同一文件不触发 change。现改为进入函数即重置。
+  - 原生目录选择对话框未绑定父窗口，可能被主窗口遮住，现用 `AttachToWindow` 绑定当前窗口。
+- **错误提示改进**：`formatSSHError` 增加算法不兼容、主机密钥校验失败等分支，并覆盖 Windows 的 `wsarecv` / `forcibly closed` 表述；不再把本机内网 IP 暴露在提示里。
+
+#### 新增功能 (Added)
+
+- **主机密钥变更自动更新（ToFU 模式）**：服务器重装/云主机重建导致主机密钥变更时，追加新条目到 known_hosts 并告警，不再直接连接失败（strict 模式不受影响）。
+
+#### 测试 (Tests)
+
+- 新增 `ssh/client_retry_test.go`（瞬时握手失败判定）、`ssh/storage_saved_test.go`（新建连接落盘，#17 回归）、`ssh/service_error_test.go`（错误文案格式化）。
+
+---
 ### [v0.4.2] - 2026-08-18
 
 系统环境检测、SFTP 断点续传、多标签页优化、全面多语言支持、构建流程修复等重要更新。

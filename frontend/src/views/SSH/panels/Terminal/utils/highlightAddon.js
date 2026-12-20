@@ -42,29 +42,14 @@ function getColors() {
 /**
  * 为输出添加语法高亮
  */
-// 剥离所有 ANSI/OSC 转义序列，只保留可见文本
-function stripAnsiSequences(str) {
-  // \x1b] ... \x07 (OSC)  \x1b] ... \x1b\\ (OSC ST)
-  // \x1b[ ... letter (CSI)  \x1b[ ... space+letter (私有)
-  // \x1b] ... \x07
-  // \x1b[^\x1b\x07]*[\x07\x1b\\]
-  return str
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')  // OSC 序列
-    .replace(/\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]/g, '')  // CSI 序列
-    .replace(/\x1b[\x20-\x2f]*[\x30-\x3f]*[\x40-\x5f]/g, '')  // 其他转义
-    .replace(/\x1b./g, '')  // fallback: 任何剩余的 ESC + 字符
-}
-
 export function highlightOutput(output) {
   if (!output || output.length > 50000) return output
 
-  // 如果输出中包含转义序列，先剥离再判断是否有意义
+  // 已有转义序列的输出直接交给 xterm 渲染。
+  // 千万不要在含 ANSI 的文本上再跑下面的正则着色：数字/关键字规则会把
+  // 新的颜色码插进已有颜色码的参数中间（如 \x1b[01;34m → \x1b[\x1b[36m01\x1b[0m;34m），
+  // 结果颜色码被破坏、后续字符被当作参数吞掉，终端里就表现为内容错乱和截断。
   if (output.includes('\x1b') || output.includes('\x07')) {
-    const stripped = stripAnsiSequences(output)
-    // 如果剥离后无可显示内容，直接返回原始输出（让 xterm 处理转义）
-    if (!stripped.trim()) return output
-    // 对纯文本部分做高亮，再把原始转义序列拼回去会很复杂且易出错
-    // 最安全的做法：已有转义序列的输出不做额外高亮，直接交给 xterm 渲染
     return output
   }
 

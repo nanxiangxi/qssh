@@ -31,6 +31,7 @@ type SSHService struct {
 
 	reconnectMu      sync.RWMutex
 	reconnectConfigs map[string]*SSHConfig
+	reconnecting     map[string]bool // 正在自动重连的 connID，避免重复循环
 
 	directoryUploadCancelMu sync.Mutex
 	directoryUploadCancelled bool
@@ -46,6 +47,7 @@ func NewSSHService() *SSHService {
 		monitorHistory:   NewMonitorHistory(),
 		shellSessions:    make(map[string]bool),
 		reconnectConfigs: make(map[string]*SSHConfig),
+		reconnecting:     make(map[string]bool),
 	}
 }
 
@@ -119,10 +121,26 @@ func formatSSHError(err error) error {
 		return &FriendlyError{Message: "连接被拒绝：请检查服务器是否运行SSH服务"}
 	case contains(errMsg, "no route to host", "network is unreachable"):
 		return &FriendlyError{Message: "网络不可达：请检查网络连接"}
+	case contains(errMsg, "no common algorithm"):
+		return &FriendlyError{Message: "加密算法不兼容：服务器与客户端没有共同支持的加密算法，请升级服务器的 SSH 服务"}
+	case contains(errMsg, "knownhosts: key is revoked"):
+		return &FriendlyError{Message: "主机密钥校验失败：该服务器密钥已被吊销，拒绝连接"}
+	case contains(errMsg, "knownhosts: key mismatch"):
+		return &FriendlyError{Message: "主机密钥校验失败：服务器密钥与本地记录不一致（strict 模式下需手动更新 known_hosts）"}
+	case contains(errMsg, "knownhosts: key is unknown"):
+		return &FriendlyError{Message: "主机密钥校验失败：未知服务器（strict 模式下拒绝连接）"}
 	case contains(errMsg, "handshake failed"):
-		return &FriendlyError{Message: "连接失败：无法与服务器建立安全连接"}
+		detail := handshakeDetail(errMsg)
+		switch {
+		case detail == "EOF":
+			return &FriendlyError{Message: "安全连接失败：服务器关闭了连接（服务器繁忙或不是 SSH 服务），请重试"}
+		case isConnReset(detail):
+			return &FriendlyError{Message: "安全连接失败：服务器重置了连接（服务器繁忙或不是 SSH 服务），请重试"}
+		}
+		return &FriendlyError{Message: "无法与服务器建立安全连接：" + stripNetOpPrefix(detail)}
 	}
 
+	errMsg = strings.TrimPrefix(errMsg, "连接SSH服务器失败: ")
 	if idx := strings.Index(errMsg, ":"); idx > 0 {
 		return &FriendlyError{Message: "连接失败：" + errMsg[:idx]}
 	}
@@ -136,6 +154,46 @@ func contains(s string, substrs ...string) bool {
 		}
 	}
 	return false
+}
+
+// handshakeDetail 取出 handshake failed 之后的具体原因
+func handshakeDetail(errMsg string) string {
+	const marker = "ssh: handshake failed: "
+	if i := strings.Index(errMsg, marker); i >= 0 {
+		return errMsg[i+len(marker):]
+	}
+	return errMsg
+}
+
+// isConnReset 判断是否为连接被对端重置/关闭，
+// 覆盖 Windows（wsarecv / forcibly closed）与 Unix（connection reset / broken pipe）两侧的表述
+func isConnReset(detail string) bool {
+	return contains(detail,
+		"connection reset",
+		"connection was aborted",
+		"reset by peer",
+		"broken pipe",
+		"forcibly closed",
+		"wsarecv",
+		"wsasend",
+	)
+}
+
+// stripNetOpPrefix 去掉 net.OpError 的 "read tcp 内网IP:port->对端IP:port: " 前缀，
+// 避免把本机内网地址暴露在提示里
+func stripNetOpPrefix(detail string) string {
+	for _, op := range []string{"read tcp ", "write tcp ", "dial tcp ", "read udp ", "write udp "} {
+		if !strings.HasPrefix(detail, op) {
+			continue
+		}
+		rest := detail[len(op):]
+		// 形如 192.168.31.207:52873->103.236.84.213:49384: 后面的部分
+		if i := strings.Index(rest, ": "); i >= 0 {
+			return rest[i+2:]
+		}
+		return rest
+	}
+	return detail
 }
 
 // FriendlyError 友好的错误类型
@@ -646,11 +704,16 @@ func (s *SSHService) SelectLocalDirectoryAndUpload(connID string, remotePath str
 
 	s.ResetDirectoryUploadCancel()
 
-	localDir, err := s.app.Dialog.OpenFile().
+	dlg := s.app.Dialog.OpenFile().
 		SetTitle("选择要上传的目录").
 		CanChooseDirectories(true).
-		CanChooseFiles(false).
-		PromptForSingleSelection()
+		CanChooseFiles(false)
+	// 绑定父窗口：不指定父窗口时对话框可能被其它窗口遮住，
+	// 用户看到的现象就是"点了上传没反应、窗口没弹出来"
+	if w := s.app.Window.Current(); w != nil {
+		dlg = dlg.AttachToWindow(w)
+	}
+	localDir, err := dlg.PromptForSingleSelection()
 
 	if err != nil || localDir == "" {
 		return fmt.Errorf("用户取消选择或发生错误")
@@ -1408,7 +1471,27 @@ func (s *SSHService) Reconnect(connID string) error {
 
 // AutoReconnect 自动重连（指数退避，最多重试 10 次，约 3 分钟）
 func (s *SSHService) AutoReconnect(connID string) {
+	// 断线回调可能被 keepalive、健康检查、shell EOF 多处同时触发；
+	// 不去重就会并发跑多个重连循环，把服务端 MaxStartups 名额占满，
+	// 反而导致握手被随机丢弃（"偶尔连不上"）。
+	s.reconnectMu.Lock()
+	if s.reconnecting == nil {
+		s.reconnecting = make(map[string]bool)
+	}
+	if s.reconnecting[connID] {
+		s.reconnectMu.Unlock()
+		return
+	}
+	s.reconnecting[connID] = true
+	s.reconnectMu.Unlock()
+
 	go func() {
+		defer func() {
+			s.reconnectMu.Lock()
+			delete(s.reconnecting, connID)
+			s.reconnectMu.Unlock()
+		}()
+
 		maxRetries := 10
 		retryDelay := 2 * time.Second
 		maxDelay := 30 * time.Second
