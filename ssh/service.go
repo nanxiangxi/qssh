@@ -368,23 +368,20 @@ func (s *SSHService) CreateAndConnectWithGroup(config *SSHConfig, groupID string
 func (s *SSHService) Disconnect(connID string) error {
 	s.mu.Lock()
 	client, ok := s.clients[connID]
-	if !ok {
-		s.mu.Unlock()
-		return nil
+	if ok {
+		client.Close()
+		delete(s.clients, connID)
+		delete(s.shellSessions, connID)
 	}
-
-	client.Close()
-	delete(s.clients, connID)
-	delete(s.shellSessions, connID)
 	s.storage.DeleteFromCache(connID)
 	// 必须在释放锁之后再广播：broadcastConnections -> GetAllConnections 会取 RLock，
 	// 而 Go 的 RWMutex 不可重入，持写锁调用会永久阻塞 ——
 	// 这正是侧边栏「关闭连接」点了没反应的原因。
 	s.mu.Unlock()
 
-	// 把连接从它所在的分组里摘掉。
+	// 即便这条连接已经断开（s.clients 里没有），也要把它从分组里摘掉：
 	// SSH 页面的标签页是由分组的 ConnIDs 生成的（GetGroupConnectionInfos），
-	// 只关掉 SSH 客户端、不摘分组的话，标签页会一直留在那里。
+	// 不摘分组的话，点标签 ✕ 之后它会在 500ms 后又被广播回来（标签页关不掉）。
 	if group := s.groupManager.GetGroupByConnID(connID); group != nil {
 		s.groupManager.DetachConnection(group.ID, connID)
 		if s.app != nil {

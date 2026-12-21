@@ -184,7 +184,7 @@ const closeTab = (connId) => {
   showCloseTabModal.value = true
 }
 
-// 确认关闭标签
+// 确认关闭标签（只关闭这一条连接，不动分组）
 const confirmCloseTab = async () => {
   if (!tabToClose.value) return
 
@@ -193,8 +193,16 @@ const confirmCloseTab = async () => {
     const wasActive = tab.active
     const remainingTabs = tabs.value.filter(t => t.id !== tab.id)
 
-    // ✅ 不再调用 Disconnect（断开整个SSH连接），而是关闭 DockviewLayout 窗口
-    // DockviewLayout 内部的 onDidRemovePanel 会清理 session
+    // 标签页上的 ✕ = 关闭「这一条连接」：断开它并从分组里摘掉，
+    // 分组本身和其它标签不受影响（彻底关闭分组请用右上角的关闭按钮）。
+    // 之前只在前端 tabsStore.closeTab，没通知后端，分组里还留着这条连接，
+    // 500ms 后后端广播 ssh:group-updated 又把它加回标签页。
+    try {
+      await Disconnect(tab.id)
+    } catch (e) {
+      console.warn('[TopBookmarkBar] 关闭标签时断开连接失败（继续关闭标签）:', e)
+    }
+
     // 关闭标签
     tabsStore.closeTab(tab.id)
 

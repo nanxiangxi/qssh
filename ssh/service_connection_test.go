@@ -225,3 +225,61 @@ func TestDisconnectRemovesFromGroup(t *testing.T) {
 		t.Fatalf("断开不应删除连接配置: %v", err)
 	}
 }
+
+// 标签页上的 ✕ 走的是 Disconnect。如果这条连接已经断开（s.clients 里没有，
+// 例如网络掉线后再点子标签的 ✕），Disconnect 也必须把它从分组摘掉，
+// 否则 500ms 后后端广播 ssh:group-updated 会把它又加回标签页。
+func TestDisconnectDetachesAlreadyDisconnected(t *testing.T) {
+	s := newTestService(t)
+
+	c := &ConnectionInfo{ID: "conn_group_2", Host: "192.0.2.101", Port: 22, Username: "root", Saved: true}
+	if err := s.storage.AddConnection(c); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.storage.MarkAsSaved(c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.groupManager.AddConnectionToGroup("group-1", c.ID); err != nil {
+		t.Fatal(err)
+	}
+	// 故意不放进 s.clients：模拟这条连接已经断开
+
+	if err := s.Disconnect(c.ID); err != nil {
+		t.Fatalf("Disconnect 失败: %v", err)
+	}
+	if infos := s.GetGroupConnectionInfos("group-1"); len(infos) != 0 {
+		t.Fatalf("已断开的连接也应从分组摘掉（实际还剩 %d 条）", len(infos))
+	}
+}
+
+// 点标签 ✕ 只应该摘掉「这一条」连接，同组里其他标签不受影响。
+func TestDisconnectKeepsOtherGroupMembers(t *testing.T) {
+	s := newTestService(t)
+
+	keep := &ConnectionInfo{ID: "conn_keep", Host: "192.0.2.102", Port: 22, Username: "root", Saved: true}
+	drop := &ConnectionInfo{ID: "conn_drop", Host: "192.0.2.103", Port: 22, Username: "root", Saved: true}
+	for _, c := range []*ConnectionInfo{keep, drop} {
+		if err := s.storage.AddConnection(c); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.storage.MarkAsSaved(c.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.groupManager.AddConnectionToGroup("group-1", c.ID); err != nil {
+			t.Fatal(err)
+		}
+		s.clients[c.ID] = &SSHClient{config: &SSHConfig{Host: c.Host, Port: 22, Username: "root"}}
+	}
+
+	if err := s.Disconnect(drop.ID); err != nil {
+		t.Fatalf("Disconnect 失败: %v", err)
+	}
+
+	infos := s.GetGroupConnectionInfos("group-1")
+	if len(infos) != 1 || infos[0].ID != keep.ID {
+		t.Fatalf("只应摘掉 drop，keep 应保留，实际: %v", infos)
+	}
+	if g := s.groupManager.GetGroup("group-1"); g == nil {
+		t.Fatal("分组本身不应被删除")
+	}
+}
