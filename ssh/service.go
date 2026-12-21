@@ -382,6 +382,19 @@ func (s *SSHService) Disconnect(connID string) error {
 	// 这正是侧边栏「关闭连接」点了没反应的原因。
 	s.mu.Unlock()
 
+	// 把连接从它所在的分组里摘掉。
+	// SSH 页面的标签页是由分组的 ConnIDs 生成的（GetGroupConnectionInfos），
+	// 只关掉 SSH 客户端、不摘分组的话，标签页会一直留在那里。
+	if group := s.groupManager.GetGroupByConnID(connID); group != nil {
+		s.groupManager.DetachConnection(group.ID, connID)
+		if s.app != nil {
+			s.app.Event.Emit("ssh:group-updated", map[string]interface{}{
+				"groupID":     group.ID,
+				"connections": s.GetGroupConnectionInfos(group.ID),
+			})
+		}
+	}
+
 	s.broadcastConnections()
 	return nil
 }

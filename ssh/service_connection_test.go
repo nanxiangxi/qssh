@@ -9,6 +9,11 @@ import (
 func newTestService(t *testing.T) *SSHService {
 	t.Helper()
 	dir := t.TempDir()
+	gm := &GroupManager{
+		groups:   map[string]*SSHGroup{"group-1": {ID: "group-1", Name: "默认分组", IsDefault: true}},
+		nextID:   2,
+		dataFile: filepath.Join(dir, "groups.json"),
+	}
 	return &SSHService{
 		clients: make(map[string]*SSHClient),
 		storage: &StorageManager{
@@ -16,7 +21,7 @@ func newTestService(t *testing.T) *SSHService {
 			dataFile:    filepath.Join(dir, "connections.json"),
 			cipher:      &aesCipher{key: make([]byte, 32)},
 		},
-		groupManager:     NewGroupManager(),
+		groupManager:     gm,
 		reconnectConfigs: make(map[string]*SSHConfig),
 		reconnecting:     make(map[string]bool),
 		shellSessions:    make(map[string]bool),
@@ -180,5 +185,43 @@ func TestDisconnectDoesNotDeadlock(t *testing.T) {
 	case <-acquired:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Disconnect 后 s.mu 未释放")
+	}
+}
+
+// 侧边栏「关闭连接」后，SSH 页面的标签页来自分组（GetGroupConnectionInfos），
+// 所以 Disconnect 必须把连接从分组里摘掉，否则标签页会一直留着。
+func TestDisconnectRemovesFromGroup(t *testing.T) {
+	s := newTestService(t)
+
+	c := &ConnectionInfo{ID: "conn_group_1", Host: "192.0.2.100", Port: 22, Username: "root", Saved: true}
+	if err := s.storage.AddConnection(c); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.storage.MarkAsSaved(c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.groupManager.AddConnectionToGroup("group-1", c.ID); err != nil {
+		t.Fatal(err)
+	}
+	s.clients[c.ID] = &SSHClient{config: &SSHConfig{Host: "192.0.2.100", Port: 22, Username: "root"}}
+
+	// 连接在分组里，标签页才会显示
+	if infos := s.GetGroupConnectionInfos("group-1"); len(infos) != 1 {
+		t.Fatalf("断开前分组应有 1 条连接，实际 %d", len(infos))
+	}
+
+	if err := s.Disconnect(c.ID); err != nil {
+		t.Fatalf("Disconnect 失败: %v", err)
+	}
+
+	if infos := s.GetGroupConnectionInfos("group-1"); len(infos) != 0 {
+		t.Fatalf("关闭连接后应从分组摘掉，否则 SSH 标签页还在（实际还剩 %d 条）", len(infos))
+	}
+	// 分组本身要保留（默认分组不能被删掉），连接配置也要保留
+	if g := s.groupManager.GetGroup("group-1"); g == nil {
+		t.Fatal("默认分组不应被删除")
+	}
+	if _, err := s.storage.GetConnection(c.ID); err != nil {
+		t.Fatalf("断开不应删除连接配置: %v", err)
 	}
 }

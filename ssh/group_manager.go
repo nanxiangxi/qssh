@@ -235,6 +235,30 @@ func (gm *GroupManager) RemoveConnectionFromGroup(groupID, connID string) error 
 	return nil
 }
 
+// DetachConnection 把连接从所在分组里摘掉，但保留分组本身。
+// 与 RemoveConnectionFromGroup 的区别：后者在分组被清空时会把整个分组（含默认分组）删掉，
+// 而「关闭连接」只应该让这条连接从标签页消失，分组本身要留着。
+// 返回是否真的摘掉了。
+func (gm *GroupManager) DetachConnection(groupID, connID string) bool {
+	gm.mu.Lock()
+	defer gm.mu.Unlock()
+
+	group, exists := gm.groups[groupID]
+	if !exists {
+		return false
+	}
+
+	for i, id := range group.ConnIDs {
+		if id == connID {
+			group.ConnIDs = append(group.ConnIDs[:i], group.ConnIDs[i+1:]...)
+			log.Info("已从分组摘除连接", "group", groupID, "conn", connID, "remaining", len(group.ConnIDs))
+			gm.saveGroups()
+			return true
+		}
+	}
+	return false
+}
+
 // GetGroupByConnID 根据连接ID查找分组
 func (gm *GroupManager) GetGroupByConnID(connID string) *SSHGroup {
 	gm.mu.RLock()

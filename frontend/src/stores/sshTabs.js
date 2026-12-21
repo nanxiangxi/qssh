@@ -118,27 +118,53 @@ export const useSSHTabsStore = defineStore('sshTabs', () => {
     }
   }
 
-  // 刷新标签列表（用于事件同步）- 纯增量更新，不破坏现有状态
+  // 刷新标签列表（用于事件同步）
   const refreshTabs = (newTabs) => {
     console.log('[SSHTabs] 🔄 收到刷新请求，新标签数:', newTabs.length, '当前标签数:', tabs.value.length)
-    
+
     // 如果数据完全相同，跳过更新
     if (tabs.value.length === newTabs.length && tabs.value.length > 0) {
       const isSame = tabs.value.every((tab, index) => {
-        return tab.id === newTabs[index].id && 
+        return tab.id === newTabs[index].id &&
                tab.name === newTabs[index].name &&
                tab.status === newTabs[index].status
       })
-      
+
       if (isSame) {
         console.log('[SSHTabs] ⏭️ 数据未变化，跳过更新')
         return
       }
     }
-    
-    // ✅ 增量更新策略：只添加缺失的标签，不删除任何标签
+
+    const incomingIds = new Set(newTabs.map(t => t.id))
+
+    // 0. 移除已经不在后端列表里的标签。
+    //    后端「关闭连接」(Disconnect) 会把连接从分组里摘掉，
+    //    分组列表就少了这一条；这里必须跟着删掉对应标签，
+    //    否则侧边栏关了连接，SSH 页面的标签还在。
+    let removedCount = 0
+    for (let i = tabs.value.length - 1; i >= 0; i--) {
+      const id = tabs.value[i].id
+      if (!incomingIds.has(id)) {
+        console.log('[SSHTabs] ➖ 移除标签:', id)
+        const wasActive = tabs.value[i].active
+        tabs.value.splice(i, 1)
+        removedCount++
+        if (wasActive) {
+          // 原来激活的标签被移除：激活剩下的第一个
+          if (tabs.value.length > 0) {
+            tabs.value[0].active = true
+            activeTabId.value = tabs.value[0].id
+          } else {
+            activeTabId.value = null
+          }
+        }
+      }
+    }
+
+    // ✅ 增量更新策略：只添加缺失的标签
     const currentIds = new Set(tabs.value.map(t => t.id))
-    
+
     // 1. 添加新标签（后端有但前端没有的）
     let addedCount = 0
     for (const newTab of newTabs) {
@@ -151,7 +177,7 @@ export const useSSHTabsStore = defineStore('sshTabs', () => {
         addedCount++
       }
     }
-    
+
     // 2. 更新现有标签的状态和名称
     let updatedCount = 0
     for (const tab of tabs.value) {
@@ -168,11 +194,8 @@ export const useSSHTabsStore = defineStore('sshTabs', () => {
         }
       }
     }
-    
-    // 3. ❗ 不删除任何标签！用户手动关闭的标签由 closeTab() 处理
-    // 如果后端列表比前端少，说明用户已经关闭了某些标签，不需要再处理
-    
-    console.log('[SSHTabs] ✅ 刷新完成，添加了', addedCount, '个，更新了', updatedCount, '个，当前标签数:', tabs.value.length)
+
+    console.log('[SSHTabs] ✅ 刷新完成，移除', removedCount, '个，添加了', addedCount, '个，更新了', updatedCount, '个，当前标签数:', tabs.value.length)
   }
 
   return {

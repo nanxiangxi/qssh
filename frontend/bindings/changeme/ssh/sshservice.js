@@ -328,7 +328,8 @@ export function GenerateSSHKey(name, keyType, comment, bits) {
 }
 
 /**
- * GetAllConnections 获取所有连接（含分组 ID 和真实在线状态）
+ * GetAllConnections 获取所有连接（含分组 ID 和真实在线状态）。
+ * 已保存的连接显示在侧边栏「已保存」区，未保存的临时连接显示在「缓存」区。
  * @returns {$CancellablePromise<($models.ConnectionInfo | null)[]>}
  */
 export function GetAllConnections() {

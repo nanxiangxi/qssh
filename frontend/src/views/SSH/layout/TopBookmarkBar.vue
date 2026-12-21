@@ -476,13 +476,25 @@ onMounted(() => {
       
       // 调用 store 的 refreshTabs（现在是增量更新）
       tabsStore.refreshTabs(newTabs)
-      
+
       // 如果没有激活的标签，激活第一个并设置 currentConnectionId
       if (tabs.value.length > 0 && !activeTabId.value) {
         const firstConnId = tabs.value[0].id
         tabsStore.activateTab(firstConnId)
         sshLayoutStore.setCurrentConnection(firstConnId)
         console.log('[TopBookmarkBar] ✅ 已激活第一个连接:', firstConnId)
+      }
+
+      // 当前连接被移除（侧边栏「关闭连接」）后，同步把 currentConnectionId 切到剩下的标签，
+      // 否则 TabContent 的 is-active 全为 false，整个内容区什么都不会显示。
+      const current = sshLayoutStore.currentConnectionId
+      if (current && !tabs.value.some(t => t.id === current)) {
+        const next = tabs.value[0]?.id || null
+        if (next) {
+          tabsStore.activateTab(next)
+          sshLayoutStore.setCurrentConnection(next)
+          console.log('[TopBookmarkBar] 🔄 当前连接已移除，切换到:', next)
+        }
       }
     })
     
