@@ -845,8 +845,8 @@ async function syncUpload() {
       cloudConns = await CloudService.PullSync() || []
     } catch {}
 
-    // 2. 获取本地连接
-    const localConns = await SSHService.GetAllConnections() || []
+    // 2. 获取本地连接（只同步用户手工保存过的；临时连接只存在于内存，不应上云）
+    const localConns = (await SSHService.GetAllConnections() || []).filter(c => c.saved)
     const now = new Date().toISOString()
 
     // 3. 合并：本地连接覆盖同 host:port 的云端连接，保留云端独有的连接

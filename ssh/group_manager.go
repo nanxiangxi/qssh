@@ -191,6 +191,14 @@ func (gm *GroupManager) AddConnectionToGroup(groupID, connID string) error {
 		return fmt.Errorf("分组不存在: %s", groupID)
 	}
 
+	// 连接「已保存的连接」时会复用原来的 connID，同一条记录可能被反复加入分组。
+	// 不去重的话 ConnIDs 会越堆越多（同一 id 出现多次），分组里的连接数就不对了。
+	for _, id := range group.ConnIDs {
+		if id == connID {
+			return nil
+		}
+	}
+
 	group.ConnIDs = append(group.ConnIDs, connID)
 	log.Info("添加连接到分组", "group", groupID, "conn", connID)
 	gm.saveGroups()

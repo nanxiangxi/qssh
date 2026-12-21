@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 )
 
@@ -121,7 +122,47 @@ func (sm *StorageManager) loadConnections() {
 		sm.decryptInPlace(c)
 		sm.connections[c.ID] = c
 	}
-	log.Info("加载连接成功", "count", len(conns))
+	sm.dedupeSavedLocked()
+	log.Info("加载连接成功", "count", len(sm.connections))
+}
+
+// dedupeSavedLocked 清理重复的已保存连接。
+// v0.4.3 曾误把「连接即保存」当成产品行为，导致每次连接都会新存一条，
+// 同一台服务器在保存区里堆出多条（同 host:port:username）。
+// 这里按 host:port:username 归并，保留最早的一条（通常是用户原本手工保存的那条）。
+// 调用者需持有写锁。
+func (sm *StorageManager) dedupeSavedLocked() {
+	seen := make(map[string]string, len(sm.connections)) // host:port:user -> 保留的 ID
+	var drop []string
+
+	// 按 ID 升序处理，保证「保留最早一条」的确定性（ID 里带时间戳）
+	ids := make([]string, 0, len(sm.connections))
+	for id := range sm.connections {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	for _, id := range ids {
+		c := sm.connections[id]
+		if !c.Saved {
+			continue
+		}
+		key := fmt.Sprintf("%s:%d:%s", c.Host, c.Port, c.Username)
+		if _, exists := seen[key]; exists {
+			drop = append(drop, id)
+			continue
+		}
+		seen[key] = id
+	}
+
+	if len(drop) == 0 {
+		return
+	}
+	for _, id := range drop {
+		delete(sm.connections, id)
+	}
+	log.Info("已清理重复的已保存连接", "dropped", len(drop))
+	_ = sm.saveLocked()
 }
 
 // migrateFromLegacy 从旧的 cache/permanent 双文件格式迁移。
@@ -256,9 +297,9 @@ func (sm *StorageManager) saveLocked() error {
 	return nil
 }
 
-// AddConnection 添加新连接。
-// 是否落盘由调用方通过 conn.Saved 决定：默认（false）视为临时连接，不落盘；
-// 设 true 则自动保存到本地，重启后仍可见。
+// AddConnection 添加新连接（默认未保存）。
+// 产品设计：连接成功后只进入内存（临时连接），是否落盘由用户手工决定
+// （右下角保存按钮 / 侧边栏右键「保存到本地」），不做任何自动保存。
 func (sm *StorageManager) AddConnection(conn *ConnectionInfo) error {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
@@ -268,6 +309,7 @@ func (sm *StorageManager) AddConnection(conn *ConnectionInfo) error {
 	}
 
 	conn.Status = "disconnected"
+	conn.Saved = false
 	sm.connections[conn.ID] = conn
 	return sm.saveLocked()
 }

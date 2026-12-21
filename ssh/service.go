@@ -254,6 +254,26 @@ func (s *SSHService) findStoredPassword(host string, port int, username string) 
 	return ""
 }
 
+// findReusableConnection 按 host:port:username 查找可复用的已有记录。
+// 优先返回已保存的那条；没有的话复用同一台服务器的临时记录。
+// 目的：连接时不要在存储里反复新建同一条服务器的记录
+// （否则侧边栏的「已保存 / 缓存」区会因为每次连接都多出一条而越来越乱）。
+func (s *SSHService) findReusableConnection(host string, port int, username string) *ConnectionInfo {
+	var cached *ConnectionInfo
+	for _, c := range s.storage.GetAllConnections() {
+		if c.Host != host || c.Port != port || c.Username != username {
+			continue
+		}
+		if c.Saved {
+			return c // 已保存的优先
+		}
+		if cached == nil {
+			cached = c
+		}
+	}
+	return cached
+}
+
 // CreateAndConnectWithGroup 创建连接并指定分组
 func (s *SSHService) CreateAndConnectWithGroup(config *SSHConfig, groupID string) (map[string]string, error) {
 	if config == nil {
@@ -267,28 +287,35 @@ func (s *SSHService) CreateAndConnectWithGroup(config *SSHConfig, groupID string
 		}
 	}
 
-	connID := generateConnectionID()
+	// 连接「已保存的连接」时复用原记录，不再新建重复记录。
+	// 新建连接（未保存过）则走临时连接：只进内存、不落盘，由用户手工保存。
+	var connID string
+	if existing := s.findReusableConnection(config.Host, config.Port, config.Username); existing != nil {
+		connID = existing.ID
+		// 已在存储里，不再 AddConnection（避免重复记录）
+	} else {
+		connID = generateConnectionID()
+		connInfo := &ConnectionInfo{
+			ID:           connID,
+			Name:         config.Name,
+			Host:         config.Host,
+			Port:         config.Port,
+			Username:     config.Username,
+			Password:     config.Password,
+			KeyPath:      config.KeyPath,
+			PrivateKey:   config.PrivateKey,
+			JumpHost:     config.JumpHost,
+			JumpUsername: config.JumpUsername,
+			JumpPassword: config.JumpPassword,
+			JumpKeyPath:  config.JumpKeyPath,
+			Status:       "disconnected",
+			Saved:        false, // 临时连接：必须由用户手工保存
+			GroupID:      groupID,
+		}
 
-	connInfo := &ConnectionInfo{
-		ID:           connID,
-		Name:         config.Name,
-		Host:         config.Host,
-		Port:         config.Port,
-		Username:     config.Username,
-		Password:     config.Password,
-		KeyPath:      config.KeyPath,
-		PrivateKey:   config.PrivateKey,
-		JumpHost:     config.JumpHost,
-		JumpUsername: config.JumpUsername,
-		JumpPassword: config.JumpPassword,
-		JumpKeyPath:  config.JumpKeyPath,
-		Status:       "disconnected",
-		Saved:        true,
-		GroupID:      groupID,
-	}
-
-	if err := s.storage.AddConnection(connInfo); err != nil {
-		return nil, &FriendlyError{Message: "保存连接配置失败: " + err.Error()}
+		if err := s.storage.AddConnection(connInfo); err != nil {
+			return nil, &FriendlyError{Message: "保存连接配置失败: " + err.Error()}
+		}
 	}
 
 	type connectResult struct {
@@ -340,10 +367,9 @@ func (s *SSHService) CreateAndConnectWithGroup(config *SSHConfig, groupID string
 // Disconnect 断开 SSH 连接
 func (s *SSHService) Disconnect(connID string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	client, ok := s.clients[connID]
 	if !ok {
+		s.mu.Unlock()
 		return nil
 	}
 
@@ -351,6 +377,11 @@ func (s *SSHService) Disconnect(connID string) error {
 	delete(s.clients, connID)
 	delete(s.shellSessions, connID)
 	s.storage.DeleteFromCache(connID)
+	// 必须在释放锁之后再广播：broadcastConnections -> GetAllConnections 会取 RLock，
+	// 而 Go 的 RWMutex 不可重入，持写锁调用会永久阻塞 ——
+	// 这正是侧边栏「关闭连接」点了没反应的原因。
+	s.mu.Unlock()
+
 	s.broadcastConnections()
 	return nil
 }
@@ -944,27 +975,21 @@ func (s *SSHService) ImportSSHConfig() ([]SSHConfig, error) {
 	return configs, nil
 }
 
-// GetAllConnections 获取所有连接（含分组 ID 和真实在线状态）
+// GetAllConnections 获取所有连接（含分组 ID 和真实在线状态）。
+// 已保存的连接显示在侧边栏「已保存」区，未保存的临时连接显示在「缓存」区。
 func (s *SSHService) GetAllConnections() []*ConnectionInfo {
 	connections := s.storage.GetAllConnections()
 	var result []*ConnectionInfo
 	for _, conn := range connections {
-		if !conn.Saved {
-			continue
-		}
 		group := s.groupManager.GetGroupByConnID(conn.ID)
 		if group != nil {
 			conn.GroupID = group.ID
 		}
-		// 按 host:port:username 匹配在线状态（存储 ID 可能与活跃连接 ID 不同）
+		// 按真实连接 ID 判定在线：只有 id 对得上 s.clients 的那条才算「已连接」。
+		// 不能用 host:port:username 宽松匹配 —— 同一台服务器的历史记录会全部被标成已连接，
+		// 侧边栏的「断开连接 / 删除」菜单项条件跟着错乱。
 		s.mu.RLock()
-		isOnline := false
-		for _, client := range s.clients {
-			if client.config.Host == conn.Host && client.config.Port == conn.Port && client.config.Username == conn.Username {
-				isOnline = true
-				break
-			}
-		}
+		_, isOnline := s.clients[conn.ID]
 		s.mu.RUnlock()
 		if isOnline {
 			conn.Status = "connected"

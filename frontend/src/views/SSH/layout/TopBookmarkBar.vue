@@ -334,7 +334,8 @@ async function cloudUpload() {
       cloudConns = await CloudService.PullSync() || []
     } catch {}
 
-    const localConns = await SSHService.GetAllConnections() || []
+    // 只上传用户手工保存过的连接；临时连接只存在于内存，不应上云
+    const localConns = (await SSHService.GetAllConnections() || []).filter(c => c.saved)
     const now = new Date().toISOString()
 
     const merged = new Map()
